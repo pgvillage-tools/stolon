@@ -32,7 +32,7 @@ require (
 	go.etcd.io/etcd/client/v3 v3.7.4
 	k8s.io/api v0.37.3
 	k8s.io/apimachinery v0.37.3
-	k8s.io/client-go v0.37.2
+	k8s.io/client-go v0.37.3
 )
 
 require (
