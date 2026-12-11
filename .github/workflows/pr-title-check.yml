@@ -1,7 +1,7 @@
 name: "Lint PR"
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
   # The title was already checked on the pull request; in the merge queue the check must just pass
   merge_group:
