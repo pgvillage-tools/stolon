@@ -28,7 +28,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/etcd v0.45.0
-	go.etcd.io/etcd/api/v3 v3.7.4
+	go.etcd.io/etcd/api/v3 v3.7.5
 	go.etcd.io/etcd/client/v3 v3.7.4
 	k8s.io/api v0.38.0
 	k8s.io/apimachinery v0.38.0
