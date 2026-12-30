@@ -7,6 +7,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # The Kubernetes modules only work together in the same version, so bump them in one PR
+    groups:
+      kubernetes:
+        patterns: ["k8s.io/*"]
     commit-message:
       prefix: "fix"
       prefix-development: "chore"
