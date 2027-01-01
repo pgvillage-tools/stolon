@@ -6,7 +6,7 @@ on:
 
 env:
   # Golang version to use across CI steps
-  GOLANG_VERSION: '1.26' # As we have go toolchain 1.26 specified in go.mod
+  GOLANG_VERSION: '1.27'
 
 jobs:
   binaries:
