@@ -160,6 +160,7 @@ type config struct {
 	canBeMaster             bool
 	canBeSynchronousReplica bool
 	disableDataDirLocking   bool
+	allowWipeExistingDB     bool
 }
 
 var cfg config
@@ -195,6 +196,7 @@ func init() {
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.canBeMaster, "can-be-master", true, "prevent keeper from being elected as master")
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.canBeSynchronousReplica, "can-be-synchronous-replica", true, "prevent keeper from being chosen as synchronous replica")
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.disableDataDirLocking, "disable-data-dir-locking", false, "disable locking on data dir. Warning! It'll cause data corruptions if two keepers are concurrently running with the same data dir.")
+	CmdKeeper.PersistentFlags().BoolVar(&cfg.allowWipeExistingDB, "allow-wipe-existing-db", false, "allow the keeper to wipe an existing PGDATA (new-UID init or PITR restore); default: refuse and crash; DANGEROUS")
 	// revive:enable
 
 	_, logger := logging.GetLogComponent(ctx, logging.KeeperComponent)
@@ -576,6 +578,7 @@ type PostgresKeeper struct {
 
 	canBeMaster             *bool
 	canBeSynchronousReplica *bool
+	allowWipeExistingDB     bool
 }
 
 // NewPostgresKeeper is function which makes a new postgreskeeper
@@ -627,6 +630,7 @@ func NewPostgresKeeper(ctx context.Context, cfg *config, end chan error) (*Postg
 
 		canBeMaster:             &cfg.canBeMaster,
 		canBeSynchronousReplica: &cfg.canBeSynchronousReplica,
+		allowWipeExistingDB:     cfg.allowWipeExistingDB,
 
 		e:   e,
 		end: end,
@@ -658,6 +662,10 @@ func NewPostgresKeeper(ctx context.Context, cfg *config, end chan error) (*Postg
 	}
 
 	logger.Info().Str("keeper uid", p.keeperLocalState.UID).Msg("")
+
+	if cfg.allowWipeExistingDB {
+		logger.Info().Msg("allow-wipe-existing-db is enabled: the safety guard against wiping an existing PGDATA on UID mismatch is disabled")
+	}
 
 	err = p.loadDBLocalState()
 	if err != nil && !os.IsNotExist(err) {
@@ -1319,6 +1327,10 @@ func (p *PostgresKeeper) postgresKeeperSM(ctx context.Context) {
 
 		switch db.Spec.InitMode {
 		case cluster.NewDB:
+			if initialized && !p.allowWipeExistingDB {
+				logger.Error().Msg("cluster data assigns a new DB UID but local PGDATA already exists; refusing to wipe it")
+				logger.Fatal().Msg("keeper refusing to wipe and reinitialize an existing database cluster; manual intervention required (override: --allow-wipe-existing-db)")
+			}
 			logger.Info().Msg("initializing the database cluster")
 			ndbls := &DBLocalState{
 				UID: db.UID,
@@ -1389,6 +1401,10 @@ func (p *PostgresKeeper) postgresKeeperSM(ctx context.Context) {
 				return
 			}
 		case cluster.PITRDB:
+			if initialized && !p.allowWipeExistingDB {
+				logger.Error().Msg("cluster data requires a PITR restore but local PGDATA already exists; refusing to wipe it")
+				logger.Fatal().Msg("keeper refusing to restore over an existing database cluster; manual intervention required (override: --allow-wipe-existing-db)")
+			}
 			logger.Info().Msg("restoring the database cluster")
 			ndbls := &DBLocalState{
 				UID: db.UID,
