@@ -160,6 +160,7 @@ type config struct {
 	canBeMaster             bool
 	canBeSynchronousReplica bool
 	disableDataDirLocking   bool
+	uidMismatchPolicy       string
 }
 
 var cfg config
@@ -195,6 +196,7 @@ func init() {
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.canBeMaster, "can-be-master", true, "prevent keeper from being elected as master")
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.canBeSynchronousReplica, "can-be-synchronous-replica", true, "prevent keeper from being chosen as synchronous replica")
 	CmdKeeper.PersistentFlags().BoolVar(&cfg.disableDataDirLocking, "disable-data-dir-locking", false, "disable locking on data dir. Warning! It'll cause data corruptions if two keepers are concurrently running with the same data dir.")
+	CmdKeeper.PersistentFlags().StringVar(&cfg.uidMismatchPolicy, "uid-mismatch-policy", "guard", "behavior on DB UID mismatch with initialized PGDATA: wipe (re-initialize), guard (refuse and crash; default), reuse (adopt existing PGDATA under the new UID)")
 	// revive:enable
 
 	_, logger := logging.GetLogComponent(ctx, logging.KeeperComponent)
@@ -576,6 +578,7 @@ type PostgresKeeper struct {
 
 	canBeMaster             *bool
 	canBeSynchronousReplica *bool
+	uidMismatchPolicy       string
 }
 
 // NewPostgresKeeper is function which makes a new postgreskeeper
@@ -627,6 +630,7 @@ func NewPostgresKeeper(ctx context.Context, cfg *config, end chan error) (*Postg
 
 		canBeMaster:             &cfg.canBeMaster,
 		canBeSynchronousReplica: &cfg.canBeSynchronousReplica,
+		uidMismatchPolicy:       cfg.uidMismatchPolicy,
 
 		e:   e,
 		end: end,
@@ -658,6 +662,12 @@ func NewPostgresKeeper(ctx context.Context, cfg *config, end chan error) (*Postg
 	}
 
 	logger.Info().Str("keeper uid", p.keeperLocalState.UID).Msg("")
+
+	if cfg.uidMismatchPolicy != "guard" {
+		logger.Info().
+			Str("uid-mismatch-policy", cfg.uidMismatchPolicy).
+			Msg("non-default UID mismatch policy: existing PGDATA will be wiped or adopted on DB UID mismatch")
+	}
 
 	err = p.loadDBLocalState()
 	if err != nil && !os.IsNotExist(err) {
@@ -1319,76 +1329,132 @@ func (p *PostgresKeeper) postgresKeeperSM(ctx context.Context) {
 
 		switch db.Spec.InitMode {
 		case cluster.NewDB:
-			logger.Info().Msg("initializing the database cluster")
-			ndbls := &DBLocalState{
-				UID: db.UID,
-				// Set a no generation since we aren't already converged.
-				Generation:   cluster.NoGeneration,
-				Initializing: true,
+			if initialized && p.uidMismatchPolicy == "guard" {
+				logger.Error().Msg("cluster data assigns a new DB UID but local PGDATA already exists; uid-mismatch-policy is \"guard\", refusing to wipe it")
+				logger.Fatal().Msg("keeper refusing to wipe and reinitialize an existing database cluster; manual intervention required (override: --uid-mismatch-policy=wipe)")
 			}
-			if err = p.saveDBLocalState(ndbls); err != nil {
-				logger.Error().AnErr("err", err).Msg(errorMsgDbState)
-				return
-			}
-
-			// create postgres parameters with empty InitPGParameters
-			pgParameters = p.createPGParameters(ctx, db)
-			// update pgm postgres parameters
-			pgm.SetParameters(pgParameters)
-
-			initConfig := &pg.InitConfig{}
-
-			if db.Spec.NewConfig != nil {
-				initConfig.Locale = db.Spec.NewConfig.Locale
-				initConfig.Encoding = db.Spec.NewConfig.Encoding
-				initConfig.DataChecksums = db.Spec.NewConfig.DataChecksums
-			}
-
-			if err = pgm.StopIfStarted(ctx, true); err != nil {
-				logger.Error().AnErr("err", err).Msg(errorMsgPgInst)
-				return
-			}
-			if err = pgm.RemoveAllIfInitialized(ctx); err != nil {
-				logger.Error().AnErr("err", err).Msg("failed to remove the postgres data dir")
-				return
-			}
-			if err = pgm.Init(ctx, initConfig); err != nil {
-				logger.Error().AnErr("err", err).Msg("failed to initialize postgres database cluster")
-				return
-			}
-
-			if err = pgm.StartTmpMerged(ctx); err != nil {
-				logger.Error().AnErr("err", err).Msg("failed to start instance")
-				return
-			}
-			if err = pgm.WaitReady(ctx, cd.Cluster.DefSpec().DBWaitReadyTimeout.Duration); err != nil {
-				logger.Error().AnErr("err", err).Msg("timeout waiting for instance to be ready")
-				return
-			}
-			if db.Spec.IncludeConfig {
-				pgParameters, err = pgm.GetConfigFilePGParameters(ctx)
-				if err != nil {
-					logger.Error().AnErr("err", err).Msg("failed to retrieve postgres parameters")
-					return
+			if initialized && p.uidMismatchPolicy == "reuse" {
+				// Adopt the existing PGDATA under the new UID, like ExistingDB does.
+				ndbls := &DBLocalState{
+					UID: db.UID,
+					// Set a no generation since we aren't already converged.
+					Generation:   cluster.NoGeneration,
+					Initializing: false,
 				}
-				ndbls.InitPGParameters = pgParameters
 				if err = p.saveDBLocalState(ndbls); err != nil {
 					logger.Error().AnErr("err", err).Msg(errorMsgDbState)
 					return
 				}
-			}
 
-			logger.Info().Msg("setting roles")
-			if err = pgm.SetupRoles(ctx); err != nil {
-				logger.Error().AnErr("err", err).Msg("failed to setup roles")
-				return
-			}
+				// create postgres parameters with empty InitPGParameters
+				pgParameters = p.createPGParameters(ctx, db)
+				// update pgm postgres parameters
+				pgm.SetParameters(pgParameters)
 
-			if err = pgm.StopIfStarted(ctx, true); err != nil {
-				logger.Error().AnErr("err", err).Msg(errorMsgPgInst)
-				return
+				if err = pgm.StopIfStarted(ctx, true); err != nil {
+					logger.Error().AnErr("err", err).Msg(errorMsgDbState)
+					return
+				}
+				if err = pgm.StartTmpMerged(ctx); err != nil {
+					logger.Error().AnErr("err", err).Msg("failed to start instance")
+					return
+				}
+				if err = pgm.WaitReady(ctx, cd.Cluster.DefSpec().DBWaitReadyTimeout.Duration); err != nil {
+					logger.Error().AnErr("err", err).Msg("timeout waiting for instance to be ready")
+					return
+				}
+				if db.Spec.IncludeConfig {
+					pgParameters, err = pgm.GetConfigFilePGParameters(ctx)
+					if err != nil {
+						logger.Error().AnErr("err", err).Msg("failed to retrieve postgres parameters")
+						return
+					}
+					ndbls.InitPGParameters = pgParameters
+					if err = p.saveDBLocalState(ndbls); err != nil {
+						logger.Error().AnErr("err", err).Msg(errorMsgDbState)
+						return
+					}
+				}
+				if err = pgm.StopIfStarted(ctx, true); err != nil {
+					logger.Error().AnErr("err", err).Msg(errorMsgDbState)
+					return
+				}
+			} else {
+				logger.Info().Msg("initializing the database cluster")
+				ndbls := &DBLocalState{
+					UID: db.UID,
+					// Set a no generation since we aren't already converged.
+					Generation:   cluster.NoGeneration,
+					Initializing: true,
+				}
+				if err = p.saveDBLocalState(ndbls); err != nil {
+					logger.Error().AnErr("err", err).Msg(errorMsgDbState)
+					return
+				}
+
+				// create postgres parameters with empty InitPGParameters
+				pgParameters = p.createPGParameters(ctx, db)
+				// update pgm postgres parameters
+				pgm.SetParameters(pgParameters)
+
+				initConfig := &pg.InitConfig{}
+
+				if db.Spec.NewConfig != nil {
+					initConfig.Locale = db.Spec.NewConfig.Locale
+					initConfig.Encoding = db.Spec.NewConfig.Encoding
+					initConfig.DataChecksums = db.Spec.NewConfig.DataChecksums
+				}
+
+				if err = pgm.StopIfStarted(ctx, true); err != nil {
+					logger.Error().AnErr("err", err).Msg(errorMsgPgInst)
+					return
+				}
+				if err = pgm.RemoveAllIfInitialized(ctx); err != nil {
+					logger.Error().AnErr("err", err).Msg("failed to remove the postgres data dir")
+					return
+				}
+				if err = pgm.Init(ctx, initConfig); err != nil {
+					logger.Error().AnErr("err", err).Msg("failed to initialize postgres database cluster")
+					return
+				}
+
+				if err = pgm.StartTmpMerged(ctx); err != nil {
+					logger.Error().AnErr("err", err).Msg("failed to start instance")
+					return
+				}
+				if err = pgm.WaitReady(ctx, cd.Cluster.DefSpec().DBWaitReadyTimeout.Duration); err != nil {
+					logger.Error().AnErr("err", err).Msg("timeout waiting for instance to be ready")
+					return
+				}
+				if db.Spec.IncludeConfig {
+					pgParameters, err = pgm.GetConfigFilePGParameters(ctx)
+					if err != nil {
+						logger.Error().AnErr("err", err).Msg("failed to retrieve postgres parameters")
+						return
+					}
+					ndbls.InitPGParameters = pgParameters
+					if err = p.saveDBLocalState(ndbls); err != nil {
+						logger.Error().AnErr("err", err).Msg(errorMsgDbState)
+						return
+					}
+				}
+
+				logger.Info().Msg("setting roles")
+				if err = pgm.SetupRoles(ctx); err != nil {
+					logger.Error().AnErr("err", err).Msg("failed to setup roles")
+					return
+				}
+
+				if err = pgm.StopIfStarted(ctx, true); err != nil {
+					logger.Error().AnErr("err", err).Msg(errorMsgPgInst)
+					return
+				}
 			}
 		case cluster.PITRDB:
+			if initialized && p.uidMismatchPolicy != "wipe" {
+				logger.Error().Msg("cluster data requires a PITR restore but local PGDATA already exists; refusing to wipe it")
+				logger.Fatal().Msg("keeper refusing to restore over an existing database cluster; uid-mismatch-policy is \"" + p.uidMismatchPolicy + "\" and reuse is not applicable to PITR restore; manual intervention required (override: --uid-mismatch-policy=wipe)")
+			}
 			logger.Info().Msg("restoring the database cluster")
 			ndbls := &DBLocalState{
 				UID: db.UID,
@@ -2292,6 +2358,11 @@ func keeper(c *cobra.Command, _ []string) {
 	if _, ok := validAuthMethods[cfg.pgSULocalAuthMethod]; !ok {
 		logger.Fatal().
 			Msg("--pg-su-local-auth-method must be one of: ident, authMd5, password, trust or cert")
+	}
+	switch cfg.uidMismatchPolicy {
+	case "wipe", "guard", "reuse":
+	default:
+		logger.Fatal().Msg("--uid-mismatch-policy must be one of: wipe, guard, reuse")
 	}
 
 	if cfg.pgReplPasswordFile != "" {
